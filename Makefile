@@ -1,6 +1,6 @@
 TARGET     = meshtastic-compression-test
 
-SRCS       = main.c 
+SRCS       = main.c static_histograms.c
 SRCS      += arithcode.c ac_stream.c
 
 # protobuf auto-generated source
@@ -13,6 +13,7 @@ SRCS      += rtttl.pb.c localonly.pb.c mesh.pb.c
 INCS       = -Iinc
 INCS      += -Iarithcode
 INCS      += -Igenerated
+INCS      += -I/usr/include/nanopb
 INCS      += -I/usr/local/include/nanopb
 
 LIBS       = -lmosquitto -lprotobuf-nanopb 
@@ -46,8 +47,9 @@ all: $(TARGET)
 
 generated/meshtastic:
 	$Qmkdir -p generated
-	$Qsed -i .bak -f de-cpp.sed protobufs/meshtastic/deviceonly.proto
-	$Qcd protobufs && nanopb_generator -C -D ../generated meshtastic/*.proto
+	$Qmkdir -p generated/meshtastic
+	$Qsed -i.bak -f de-cpp.sed protobufs/meshtastic/deviceonly.proto
+	$QPATH="$$HOME/.local/bin:$$PATH" nanopb_generator -C -I protobufs -D generated protobufs/meshtastic/*.proto
 
 dirs: dep obj
 
@@ -75,7 +77,7 @@ endif
 
 $(TARGET): $(OBJS)
 	@echo "[LD]      $(TARGET)"
-	$Q$(CC) $(CFLAGS) $(LDFLAGS) $^ -o $@
+	$Q$(CC) $(CFLAGS) $^ $(LDFLAGS) -o $@
 
 clean:
 	@echo "[RM]      $(TARGET)"; rm -f $(TARGET)

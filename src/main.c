@@ -10,8 +10,12 @@
 #include "meshtastic/mesh.pb.h"
 
 #include "arithcode.h"
+#include "static_histograms.h"
 
 static bool debug, dump, verbose;
+static bool use_static_hist;
+
+#define DEFAULT_TRAINED_HIST_PATH "generated/static_histograms.csv"
 
 struct user_context {
 	const char *topic;
@@ -635,14 +639,128 @@ struct compression_stats {
 	int unc_len_min, comp_len_min;		/* minimum length (and what it compressed to) */
 	int unc_len_max, comp_len_max;		/* maximum length (and what it compressed to) */
 	float unc_len_avg, comp_ratio_avg;	/* average length and compression ratio */
+	double unc_len_sum;
+	double delta_sum;
 };
+
+static bool cstats_initialized;
+static time_t cstats_t1;
+static uint32_t cstats_total_packets, cstats_total_this_run;
+static struct compression_stats cstats[256];
+
+static void compression_stats_init(void)
+{
+	if (cstats_initialized) return;
+
+	for (int i = 0; i < sizeof(cstats)/sizeof(cstats[0]); i++) {
+		struct compression_stats *cs = &cstats[i];
+		cs->num = cs->num_interval = 0;
+		cs->unc_len_min = cs->comp_len_min = -1;
+		cs->unc_len_max = cs->comp_len_max = 0;
+		cs->unc_len_avg = cs->comp_ratio_avg = 0.0f;
+		cs->unc_len_sum = cs->delta_sum = 0.0;
+	}
+
+	time(&cstats_t1);
+	cstats_total_packets = cstats_total_this_run = 0;
+	cstats_initialized = true;
+}
+
+static int compression_stats_write_summary(const char *path)
+{
+	FILE *f = fopen(path, "w");
+	if (!f) {
+		fprintf(stderr, "Error: cannot write summary file '%s'\n", path);
+		return -1;
+	}
+
+	const char *ext = strrchr(path, '.');
+	bool write_json = (ext && strcmp(ext, ".json") == 0);
+
+	/* Keep deterministic order by iterating by portnum ID. */
+	const char *columns[] = { "arithmetic", "uncompressed" };
+
+	if (write_json) {
+		fprintf(f, "{\n");
+		fprintf(f, "  \"total_packets\": %u,\n", cstats_total_packets);
+		fprintf(f, "  \"pivot_mean_delta\": {\n");
+		fprintf(f, "    \"columns\": [\"%s\", \"%s\"],\n", columns[0], columns[1]);
+		fprintf(f, "    \"rows\": [\n");
+
+		bool first_row = true;
+		for (int i = 0; i < sizeof(cstats)/sizeof(cstats[0]); i++) {
+			struct compression_stats *cs = &cstats[i];
+			if (cs->num <= 0) continue;
+
+			double mean_delta = cs->delta_sum / (double)cs->num;
+			char label[96];
+			snprintf(label, sizeof(label), "%3d: %s", cs->portnum, _portnum_str(cs->portnum));
+
+			if (!first_row) fprintf(f, ",\n");
+			first_row = false;
+			fprintf(f,
+				"      {\"port_num\": %u, \"label\": \"%s\", \"arithmetic\": %.2f, \"uncompressed\": 0.0}",
+				cs->portnum, label, mean_delta);
+		}
+		fprintf(f, "\n    ]\n");
+		fprintf(f, "  },\n");
+
+		fprintf(f, "  \"pivot_ratio_percent\": {\n");
+		fprintf(f, "    \"columns\": [\"%s\", \"%s\"],\n", columns[0], columns[1]);
+		fprintf(f, "    \"rows\": [\n");
+
+		first_row = true;
+		for (int i = 0; i < sizeof(cstats)/sizeof(cstats[0]); i++) {
+			struct compression_stats *cs = &cstats[i];
+			if (cs->num <= 0) continue;
+			double mean_delta = cs->delta_sum / (double)cs->num;
+			double avg_unc = cs->unc_len_sum / (double)cs->num;
+			double pct = (avg_unc > 0.0) ? (100.0 * mean_delta / avg_unc) : 0.0;
+			char label[96];
+			snprintf(label, sizeof(label), "%3d: %s", cs->portnum, _portnum_str(cs->portnum));
+
+			if (!first_row) fprintf(f, ",\n");
+			first_row = false;
+			fprintf(f,
+				"      {\"port_num\": %u, \"label\": \"%s\", \"arithmetic\": %.1f, \"uncompressed\": 0.0}",
+				cs->portnum, label, pct);
+		}
+		fprintf(f, "\n    ]\n");
+		fprintf(f, "  }\n");
+		fprintf(f, "}\n");
+
+	} else {
+		fprintf(f, "COMPRESSION DELTA SUMMARY (mean bytes saved vs uncompressed)\n");
+		fprintf(f, "%-26s,%12s,%12s\n", "port_label", columns[0], columns[1]);
+		for (int i = 0; i < sizeof(cstats)/sizeof(cstats[0]); i++) {
+			struct compression_stats *cs = &cstats[i];
+			if (cs->num <= 0) continue;
+			double mean_delta = cs->delta_sum / (double)cs->num;
+			char label[96];
+			snprintf(label, sizeof(label), "%3d: %s", cs->portnum, _portnum_str(cs->portnum));
+			fprintf(f, "%-26s,%12.2f,%12.1f\n", label, mean_delta, 0.0);
+		}
+
+		fprintf(f, "\nCOMPRESSION RATIO SUMMARY (mean %% change vs uncompressed)\n");
+		fprintf(f, "%-26s,%12s,%12s\n", "port_label", columns[0], columns[1]);
+		for (int i = 0; i < sizeof(cstats)/sizeof(cstats[0]); i++) {
+			struct compression_stats *cs = &cstats[i];
+			if (cs->num <= 0) continue;
+			double mean_delta = cs->delta_sum / (double)cs->num;
+			double avg_unc = cs->unc_len_sum / (double)cs->num;
+			double pct = (avg_unc > 0.0) ? (100.0 * mean_delta / avg_unc) : 0.0;
+			char label[96];
+			snprintf(label, sizeof(label), "%3d: %s", cs->portnum, _portnum_str(cs->portnum));
+			fprintf(f, "%-26s,%12.1f,%12.1f\n", label, pct, 0.0);
+		}
+	}
+
+	fclose(f);
+	return 0;
+}
 
 static void test_compression(meshtastic_data_t *md)
 {
-	static bool first = true;
-	static time_t t1;
-	static uint32_t total_packets, total_this_run;
-	static struct compression_stats cstats[256];
 	struct compression_stats *cs;
 
 	/* "weight" for new data coming into the EMA filter */
@@ -664,60 +782,49 @@ static void test_compression(meshtastic_data_t *md)
 	uint8_t unc[CDF_MAX_SYMB], *uncp = unc;
 	size_t nunc = sizeof(unc);
 
-	/* first time through, initialize the compression stats array */
-	if (first) {
-		for (int i = 0; i < sizeof(cstats)/sizeof(cstats[0]); i++) {
-			cs = &cstats[i];
-			cs->num = cs->num_interval = 0;
-			cs->unc_len_min = cs->comp_len_min = -1;
-			cs->unc_len_max = cs->comp_len_max = 0;
-			cs->unc_len_avg = cs->comp_ratio_avg = 0.0f;
-		}
-
-		time(&t1);
-		total_packets = total_this_run = 0;
-		first = false;
-	}
+	compression_stats_init();
 
 	nsym = 0;
-	if (cdf_build(cdf, &nsym, (uint8_t *)buf, len) == NULL) {
-		printf("  ** building CDF failed\n");
-		return;
+	if (!(use_static_hist && get_static_cdf_for_portnum((uint8_t)md->portnum, cdf, &nsym) == 0)) {
+		if (cdf_build(cdf, &nsym, (uint8_t *)buf, len) == NULL) {
+			printf("  ** building CDF failed\n");
+			return;
+		}
 	}
 
 	if ((ret = encode_u8_u8((void **)&outp, &nout, (void *)buf, len, cdf, nsym)) == 0) {
 		if ((ret = decode_u8_u8((void **)&uncp, &nunc, out, nout, cdf, nsym)) == 0) {
 			if (nunc == len && memcmp(buf, uncp, len) == 0) {
+				int delta = (int)nout - (int)len;
 				cs = &cstats[md->portnum];
 				cs->portnum = md->portnum;
 				++cs->num;
 				++cs->num_interval;
+				cs->unc_len_sum += (double)len;
+				cs->delta_sum += (double)delta;
 
-				/* don't count packets that didn't compress in the min/max/avg calculations */
 				float ratio = 100.0f - (100.0f * (float)nout / (float)len);
-				if (ratio > 1.0f) {
-					if (cs->num == 1) {
-						cs->unc_len_avg = (float)len;
-						cs->comp_ratio_avg = (float)ratio;
-					} else {
-						cs->unc_len_avg = (1.0f - cs_alpha) * cs->unc_len_avg + (cs_alpha * (float)len);
-						cs->comp_ratio_avg = (1.0f - cs_alpha) * cs->comp_ratio_avg + (cs_alpha * ratio);
-					}
-
-					/* update the min original/compressed sizes as a pair */
-					if (len < cs->unc_len_min || cs->num == 1) {
-						cs->unc_len_min = len;
-						cs->comp_len_min = nout;
-					}
-
-					/* update the max original/compressed sizes as a pair */
-					if (len > cs->unc_len_max || cs->num == 1) {
-						cs->unc_len_max = len;
-						cs->comp_len_max = nout;
-					}
-
-					printf("    %20s: %3.2f%% (%zd symbols: %zd -> %zd bytes) best: %d -> %d, worst: %d -> %d, avg %.1f bytes, avg ratio %3.2f%% over %d packets\n", _portnum_str(md->portnum), ratio, nsym, nunc, nout, cs->unc_len_min, cs->comp_len_min, cs->unc_len_max, cs->comp_len_max, cs->unc_len_avg, cs->comp_ratio_avg, cs->num);
+				if (cs->num == 1) {
+					cs->unc_len_avg = (float)len;
+					cs->comp_ratio_avg = (float)ratio;
+				} else {
+					cs->unc_len_avg = (1.0f - cs_alpha) * cs->unc_len_avg + (cs_alpha * (float)len);
+					cs->comp_ratio_avg = (1.0f - cs_alpha) * cs->comp_ratio_avg + (cs_alpha * ratio);
 				}
+
+				/* update the min original/compressed sizes as a pair */
+				if (len < cs->unc_len_min || cs->num == 1) {
+					cs->unc_len_min = len;
+					cs->comp_len_min = nout;
+				}
+
+				/* update the max original/compressed sizes as a pair */
+				if (len > cs->unc_len_max || cs->num == 1) {
+					cs->unc_len_max = len;
+					cs->comp_len_max = nout;
+				}
+
+				printf("    %20s: %3.2f%% (%zd symbols: %zd -> %zd bytes) best: %d -> %d, worst: %d -> %d, avg %.1f bytes, avg ratio %3.2f%% over %d packets\n", _portnum_str(md->portnum), ratio, nsym, nunc, nout, cs->unc_len_min, cs->comp_len_min, cs->unc_len_max, cs->comp_len_max, cs->unc_len_avg, cs->comp_ratio_avg, cs->num);
 
 			} else {
 				fprintf(stderr, "  ** decompression succeeded but output does not match original data!\n");
@@ -737,26 +844,105 @@ static void test_compression(meshtastic_data_t *md)
 		printf("  ** compression failed\n");
 	}
 
-	++total_packets;
-	++total_this_run;
-	if (total_this_run >= 1000) {
+	++cstats_total_packets;
+	++cstats_total_this_run;
+	if (cstats_total_this_run >= 1000) {
 		time_t t2, dt;
 		time(&t2);
-		dt = difftime(t2, t1);
-		printf("\n\nCOMPRESSION STATS (%d packets total, %d in the last %s):\n", total_packets, total_this_run, time_str(dt));
+		dt = difftime(t2, cstats_t1);
+		printf("\n\nCOMPRESSION STATS (%d packets total, %d in the last %s):\n", cstats_total_packets, cstats_total_this_run, time_str(dt));
 		for (int i = 0; i < sizeof(cstats)/sizeof(cstats[0]); i++) {
 			cs = &cstats[i];
 
 			if (cs->num > 0) {
-				printf("%20s: min: %d -> %d, max: %d -> %d, avg unc. length %.1f bytes, avg comp. ratio %3.2f%% over %d packets (%d in this interval), %.1f%%/%.1f%% of all packets this interval/ever\n", _portnum_str(cs->portnum), cs->unc_len_min, cs->comp_len_min, cs->unc_len_max, cs->comp_len_max, cs->unc_len_avg, cs->comp_ratio_avg, cs->num, cs->num_interval, 100.0f * cs->num_interval / total_this_run, 100.0f * cs->num / total_packets);
+				printf("%20s: min: %d -> %d, max: %d -> %d, avg unc. length %.1f bytes, avg comp. ratio %3.2f%% over %d packets (%d in this interval), %.1f%%/%.1f%% of all packets this interval/ever\n", _portnum_str(cs->portnum), cs->unc_len_min, cs->comp_len_min, cs->unc_len_max, cs->comp_len_max, cs->unc_len_avg, cs->comp_ratio_avg, cs->num, cs->num_interval, 100.0f * cs->num_interval / cstats_total_this_run, 100.0f * cs->num / cstats_total_packets);
 			}
 
 			cs->num_interval = 0;
 		}
 
-		total_this_run = 0;
-		time(&t1);
+		cstats_total_this_run = 0;
+		time(&cstats_t1);
 		printf("\n");
+	}
+}
+
+
+static int hex_to_bytes(const char *hex, uint8_t *buf, size_t buflen)
+{
+	size_t hexlen = strlen(hex);
+	if (hexlen % 2 != 0) return -1;
+	size_t nbytes = hexlen / 2;
+	if (nbytes > buflen) return -1;
+	for (size_t i = 0; i < nbytes; i++) {
+		unsigned int b;
+		if (sscanf(hex + 2*i, "%02x", &b) != 1) return -1;
+		buf[i] = (uint8_t)b;
+	}
+	return (int)nbytes;
+}
+
+
+static void run_from_file(const char *path, const char *summary_out)
+{
+	FILE *f = fopen(path, "r");
+	if (!f) {
+		fprintf(stderr, "Error: cannot open file '%s'\n", path);
+		return;
+	}
+
+	char line[4096];
+	uint8_t buf[2048];
+	int lineno = 0;
+
+	while (fgets(line, sizeof(line), f)) {
+		++lineno;
+
+		/* Strip trailing newline/whitespace */
+		size_t len = strlen(line);
+		while (len > 0 && (line[len-1] == '\n' || line[len-1] == '\r' || line[len-1] == ' '))
+			line[--len] = '\0';
+
+		if (len == 0) continue;
+
+		int nbytes = hex_to_bytes(line, buf, sizeof(buf));
+		if (nbytes < 0) {
+			fprintf(stderr, "Line %d: failed to parse hex\n", lineno);
+			continue;
+		}
+
+		/* Need at least a 16-byte header plus some payload */
+		if (nbytes <= 16) {
+			if (verbose) fprintf(stderr, "Line %d: too short (%d bytes), skipping\n", lineno, nbytes);
+			continue;
+		}
+
+		/* Bytes 16+ are the already-decoded protobuf Data message */
+		uint8_t *data_buf = buf + 16;
+		size_t data_len = (size_t)nbytes - 16;
+
+		meshtastic_data_t md = MESHTASTIC_DATA_INIT_DEFAULT;
+		pb_istream_t s = pb_istream_from_buffer(data_buf, data_len);
+		if (pb_decode(&s, MESHTASTIC_DATA_FIELDS, &md)) {
+			if (md.payload.size > 0) {
+				if (dump) {
+					printf("Line %d: portnum %d (%s), %d bytes\n",
+					       lineno, md.portnum, _portnum_str(md.portnum), md.payload.size);
+					decode_portnum(md.payload.bytes, md.payload.size, md.portnum);
+				}
+				test_compression(&md);
+			}
+		} else {
+			if (verbose) fprintf(stderr, "Line %d: protobuf decode failed: %s\n", lineno, PB_GET_ERROR(&s));
+		}
+	}
+
+	fclose(f);
+
+	if (summary_out && cstats_initialized) {
+		if (compression_stats_write_summary(summary_out) == 0) {
+			printf("Summary written to %s\n", summary_out);
+		}
 	}
 }
 
@@ -877,10 +1063,45 @@ static void on_connect(struct mosquitto *m, void *ctx, int rc)
 
 int main(int argc, char *argv[])
 {
+	const char *train_file = NULL;
+	const char *file_input = NULL;
+	const char *summary_out = NULL;
+	const char *hist_out = DEFAULT_TRAINED_HIST_PATH;
+
 	verbose = debug = dump = false;
+	use_static_hist = false;
+
+	for (int i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--file") == 0 && (i + 1) < argc) {
+			file_input = argv[++i];
+		} else if (strcmp(argv[i], "--summary") == 0 && (i + 1) < argc) {
+			summary_out = argv[++i];
+		} else if (strcmp(argv[i], "--train") == 0 && (i + 1) < argc) {
+			train_file = argv[++i];
+		} else if (strcmp(argv[i], "--hist-out") == 0 && (i + 1) < argc) {
+			hist_out = argv[++i];
+		}
+	}
+
+	if (train_file) {
+		if (train_static_histograms(train_file, hist_out) == 0) {
+			use_static_hist = true;
+			printf("Trained static histograms from %s -> %s\n", train_file, hist_out);
+		} else {
+			fprintf(stderr, "Static histogram training failed\n");
+			return -1;
+		}
+	}
+
+	if (file_input) {
+		run_from_file(file_input, summary_out);
+		return 0;
+	}
 
 	if (argc < 6) {
 		fprintf(stderr, "Usage: %s <broker_host> <port> <topic> <username> <password> [ca_file]\n", argv[0]);
+		fprintf(stderr, "       %s --file <packet_log> [--summary <summary.csv|summary.json>] [--train <training_packet_log>] [--hist-out <histogram.csv>]\n", argv[0]);
+		fprintf(stderr, "       default trained histogram path: %s\n", DEFAULT_TRAINED_HIST_PATH);
 		return -1;
 	}
 
